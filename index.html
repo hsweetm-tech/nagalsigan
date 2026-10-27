@@ -416,7 +416,7 @@ if(location.hostname === "busgak.github.io"){
    - 도착 응답에 버스번호(routeno)가 포함되므로 노선 매핑 API가 필요 없음
    ===================================================================== */
 
-const APP_VERSION = "v80";
+const APP_VERSION = "v81";
 const ALARM_LEAD = 0; // 고정 안전 여유 제거 (화면 숫자와 알람이 어긋나 보여서) - 보정은 노선별 학습에만 맡김
 const TAGO_HOST = "https://apis.data.go.kr/1613000"; // 국토교통부 TAGO (전국 버스정보)
 // 앱 내장 인증키 (공공데이터포털 무료 발급, TAGO 도착정보·정류소정보 활용신청 완료된 키)
@@ -737,6 +737,31 @@ function apiErr(msg, opts){
   if(opts) Object.assign(e, opts); // retryable, nodata
   return e;
 }
+/* TAGO 직접 호출 (v81): 워커는 홍콩 콜로에서 실행돼 공공 API까지 왕복이 0.5~4초 걸리는 반면,
+   apis.data.go.kr은 CORS를 허용하므로 폰에서 직접 부르면 0.1~0.6초. 직접 호출이 실패(시간 초과·키 오류·한도 등)하면 워커 경유로 폴백,
+   2회 연속 실패 시 10분간 직접 호출 생략. 이 키는 초기 버전부터 공개 저장소에 있던 개발계정 키(하루 1,000회, 조회 전용)이며
+   사용자 승인(2026-10-27)으로 앱에 포함. 값은 이미 URL 인코딩된 형태라 다시 인코딩하지 않는다 */
+const TAGO_DIRECT_KEY = "CY6xswx0du%2BG%2FSs1ci01i2CcRh7txo%2BsEIltuVhIRjprrrD7mePPFKWmv%2FA0CjEl4y7qgscUTB7Su%2FJbtIy03Q%3D%3D";
+const TAGO_DIRECT_BASE = "https://apis.data.go.kr/1613000";
+let directTagoFails = 0, directTagoBlockedUntil = 0, lastTagoPath = "";
+async function tagoDirect(service, op, params, cfg){
+  if(!TAGO_DIRECT_KEY || Date.now() < directTagoBlockedUntil) return null;
+  const url = TAGO_DIRECT_BASE + "/" + service + "/" + op + "?serviceKey=" + TAGO_DIRECT_KEY +
+    "&pageNo=1&numOfRows=200&_type=json&cityCode=" + ((provider(cfg)==="tago" && cfg.cityCode) || 23) +
+    Object.entries(params||{}).map(([k,v])=>"&"+k+"="+encodeURIComponent(v)).join("");
+  try{
+    const res = await Promise.race([fetch(url, {cache:"no-store"}), new Promise((_,rej)=>setTimeout(()=>rej(new Error("timeout")), 4000))]);
+    const text = await res.text();
+    const data = JSON.parse(text);
+    const rc = String(data && data.response && data.response.header && data.response.header.resultCode);
+    if(!["00","0","03","3"].includes(rc)) throw new Error("rc " + rc); // 키·한도·서비스 오류는 워커 경유로 처리
+    directTagoFails = 0; lastTagoPath = "직접";
+    return text;
+  }catch(e){
+    if(++directTagoFails >= 2){ directTagoBlockedUntil = Date.now() + 10*60*1000; directTagoFails = 0; }
+    return null;
+  }
+}
 /* TAGO API 호출(JSON) + 자동 재시도. 반환: 아이템 배열 (결과 없음이면 null) */
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 async function tagoCall(service, op, params, cfg){
@@ -746,7 +771,8 @@ async function tagoCall(service, op, params, cfg){
     try{
       const q = "op=" + encodeURIComponent(service + "/" + op) + "&cityCode=" + ((provider(cfg)==="tago" && cfg.cityCode) || 23) +
         Object.entries(params||{}).map(([k,v])=>"&"+k+"="+encodeURIComponent(v)).join("");
-      const text = await fetchText(PUSH_SERVER + "/p/tago?" + q);
+      let text = await tagoDirect(service, op, params, cfg);
+      if(text == null){ text = await fetchText(PUSH_SERVER + "/p/tago?" + q); lastTagoPath = "워커"; }
       let data;
       try{ data = JSON.parse(text); }
       catch(e){ throw apiErr("응답 해석 실패: " + text.slice(0,160), {retryable:true}); }
@@ -2318,7 +2344,7 @@ function perfMark(name){
     if(perfMarks.init != null) parts.push("시작 " + f("init"));
     if(perfMarks.snap != null) parts.push("저장분 표시 " + f("snap"));
     if(perfMarks.quick != null) parts.push("캐시 표시 " + f("quick"));
-    if(perfMarks.fresh != null) parts.push("서버 응답 " + f("fresh"));
+    if(perfMarks.fresh != null) parts.push("서버 응답 " + f("fresh") + (lastTagoPath ? "(" + lastTagoPath + ")" : ""));
     el.textContent = "버스각 " + APP_VERSION + (parts.length ? " · " + parts.join(" · ") : "");
     store.set("busgakPerfLast", JSON.stringify(perfMarks));
   }catch(e){}
