@@ -416,7 +416,7 @@ if(location.hostname === "busgak.github.io"){
    - 도착 응답에 버스번호(routeno)가 포함되므로 노선 매핑 API가 필요 없음
    ===================================================================== */
 
-const APP_VERSION = "v79";
+const APP_VERSION = "v80";
 const ALARM_LEAD = 0; // 고정 안전 여유 제거 (화면 숫자와 알람이 어긋나 보여서) - 보정은 노선별 학습에만 맡김
 const TAGO_HOST = "https://apis.data.go.kr/1613000"; // 국토교통부 TAGO (전국 버스정보)
 // 앱 내장 인증키 (공공데이터포털 무료 발급, TAGO 도착정보·정류소정보 활용신청 완료된 키)
@@ -1287,6 +1287,9 @@ async function fetchArrivals(cfg){
   if(firstErr && lists.every(l => l === null)) throw firstErr;
   const list = lists.filter(Boolean).flat();
   if(!list.length) return []; // 결과 없음 (운행 전 등)
+  return parseTagoArrivals(list);
+}
+function parseTagoArrivals(list){
   const out = [];
   for(const it of (list||[])){
     const est = parseInt(it.arrtime, 10);
@@ -1304,6 +1307,31 @@ async function fetchArrivals(cfg){
     });
   }
   return out;
+}
+/* 첫 화면 가속: 워커 cron(알람 시간대·첫차막차 관측)이 최근 3분 안에 받아둔 이 정류장 도착정보 원문이 있으면
+   공공 API 왕복(1~4초)을 기다리지 않고 먼저 그린다. lastFetchAt을 '받아온 시각'으로 두므로 카운트다운은 데이터 나이만큼 자동 보정.
+   본 조회(doFetch)가 끝나면 그 결과로 교체된다. 지금은 TAGO 지역만 지원 */
+async function quickFirstPaint(cfg, gen){
+  if(provider(cfg) !== "tago" || !cfg.stopId) return;
+  const ids = [...new Set([cfg.stopId, ...(cfg.stopIds||[])].map(String))];
+  for(const id of ids){
+    let snap;
+    try{ snap = JSON.parse(await fetchText(PUSH_SERVER + "/arrcache?cityCode=" + encodeURIComponent(cfg.cityCode||"") + "&stopId=" + encodeURIComponent(id))); }
+    catch(e){ return; }
+    if(!snap || !snap.at || !snap.bodies) continue;
+    if(Date.now() - snap.at > 3*60*1000) return;          // 너무 오래됨
+    if(gen !== fetchGen || lastFetchAt || cfg !== config) return; // 본 조회가 먼저 끝났거나 프로필이 바뀜
+    const list = Object.values(snap.bodies).flatMap(d => {
+      const it = d && d.response && d.response.body && d.response.body.items && d.response.body.items.item;
+      return it ? (Array.isArray(it) ? it : [it]) : [];
+    });
+    const {opts} = computeOptionsFrom(cfg, parseTagoArrivals(list));
+    cachedOpts = opts; lastFetchAt = new Date(snap.at);
+    render();
+    setStatus("최근 정보 표시 중 · 새로 확인…", true);
+    perfMark("quick");
+    return;
+  }
 }
 
 /* ---------- 출발 옵션 계산 ---------- */
@@ -1510,7 +1538,10 @@ async function computeOptions(cfg){
     refreshRouteTimes(cfg, arrivals).catch(()=>{}); // 첫차·막차는 화면을 막지 않고 뒤에서 갱신
     fetchObservedTimes(cfg).catch(()=>{});          // 워커 관측 첫차·막차 (1시간마다)
   }
-
+  return computeOptionsFrom(cfg, arrivals);
+}
+/* 도착 목록 → 출발 옵션 (부수효과 없음, quickFirstPaint와 공유) */
+function computeOptionsFrom(cfg, arrivals){
   const buses = cfg.buses || [];
   const wantedNos = buses.map(normBusNo);
   const matched = new Set();
@@ -1547,8 +1578,10 @@ function render(){
   const now = new Date();
   if(!lastFetchAt){
     // 데이터를 받아오는 중이면 빈 화면 대신 로딩 카드 (프로필 전환 직후 끊김 방지)
+    // 설정된 버스별 뼈대 카드를 바로 그려 화면 구조가 먼저 보이게 한다
     cardsEl.innerHTML = fetching
-      ? '<div class="depart-card"><div class="depart-main" style="font-size:17px; color:var(--sub)">도착정보 불러오는 중…</div></div>'
+      ? ((config.buses||[]).map((b,i) => `<div class="depart-card ${i===0?"best":""}"><div class="dc-head"><span class="busno">${escHtml(b)}</span></div><div class="depart-main" style="font-size:17px; color:var(--sub)">도착정보 확인 중…</div></div>`).join("")
+         || '<div class="depart-card"><div class="depart-main" style="font-size:17px; color:var(--sub)">도착정보 불러오는 중…</div></div>')
       : "";
     return;
   }
@@ -2272,6 +2305,24 @@ function restoreSnapshot(){
     return true;
   }catch(e){ return false; }
 }
+/* 시작 성능 진단: 스크립트 시작→초기화 끝(init), 첫 그림(quick: 서버 캐시 / snap: 저장 스냅샷), 첫 서버 응답(fresh).
+   설정 화면 맨 아래 버전 줄에 표시 → "느리다" 제보 때 어느 단계가 느린지 바로 알 수 있음 */
+const perfMarks = {};
+function perfMark(name){
+  if(perfMarks[name] != null) return;
+  perfMarks[name] = Math.round(performance.now());
+  try{
+    const el = document.getElementById("app-version-label");
+    const f = n => (perfMarks[n]/1000).toFixed(1) + "초";
+    const parts = [];
+    if(perfMarks.init != null) parts.push("시작 " + f("init"));
+    if(perfMarks.snap != null) parts.push("저장분 표시 " + f("snap"));
+    if(perfMarks.quick != null) parts.push("캐시 표시 " + f("quick"));
+    if(perfMarks.fresh != null) parts.push("서버 응답 " + f("fresh"));
+    el.textContent = "버스각 " + APP_VERSION + (parts.length ? " · " + parts.join(" · ") : "");
+    store.set("busgakPerfLast", JSON.stringify(perfMarks));
+  }catch(e){}
+}
 async function doFetch(){
   if(fetching || !config.stopId) return;
   fetching = true;
@@ -2279,12 +2330,14 @@ async function doFetch(){
   const gen = fetchGen;
   setStatus("확인 중…", true);
   document.getElementById("err-box").innerHTML="";
+  if(!lastFetchAt) quickFirstPaint(config, gen).catch(()=>{}); // 아직 아무것도 못 그렸으면 서버 캐시로 먼저 그림
   try{
     const {opts, unresolved} = await computeOptions();
     if(gen !== fetchGen){ fetching = false; doFetch(); return; } // 조회 중 프로필 전환됨 → 이 결과는 버리고 새 프로필로 다시 조회
     stabilizeOpts(opts); // 원천 데이터가 굼떠도 카운트다운이 뒤로 튀지 않게 보정
     cachedOpts = opts;
     lastFetchAt = new Date();
+    perfMark("fresh");
     saveSnapshot(); // 다음 실행 시 첫 화면을 즉시 그리기 위해 저장
     render();
     renderUnmatched(unresolved);
@@ -2670,11 +2723,12 @@ maybeShowInstall();
 updatePermBanner();
 // 첫 화면은 항상 홈 (미설정이면 홈의 안내가 설정 탭으로 유도)
 if(config.stopId && config.buses.length){
-  restoreSnapshot(); // 최근 10분 내 데이터가 있으면 즉시 카운트다운부터 표시
+  if(restoreSnapshot()) perfMark("snap"); // 최근 10분 내 데이터가 있으면 즉시 카운트다운부터 표시
   doFetch();         // 먼저 호출해 fetching 플래그를 켬
-  render();          // 스냅샷이 있으면 카드, 없으면 로딩 카드가 바로 보임 (이전엔 첫 응답까지 빈 화면)
+  render();          // 스냅샷이 있으면 카드, 없으면 버스별 뼈대 카드가 바로 보임
   keepAwake();
 }
+perfMark("init");
 </script>
 <script>
 if("serviceWorker" in navigator && (location.protocol==="https:" || location.hostname==="127.0.0.1" || location.hostname==="localhost")){
